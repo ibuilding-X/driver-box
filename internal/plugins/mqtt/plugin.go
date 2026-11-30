@@ -3,6 +3,9 @@ package mqtt
 import (
 	"errors"
 	"fmt"
+	"sync"
+
+	paho "github.com/eclipse/paho.mqtt.golang"
 	"github.com/ibuilding-x/driver-box/driverbox/config"
 	"github.com/ibuilding-x/driver-box/driverbox/helper"
 	"github.com/ibuilding-x/driver-box/driverbox/plugin"
@@ -16,6 +19,7 @@ const ProtocolName = "mqtt"
 type Plugin struct {
 	logger     *zap.Logger           // 日志
 	connectors map[string]*connector // mqtt连接池
+	connMu     sync.RWMutex          // 连接池读写锁
 	ls         *lua.LState           // lua 虚拟机
 }
 
@@ -32,7 +36,7 @@ func (p *Plugin) Initialize(logger *zap.Logger, c config.Config, ls *lua.LState)
 }
 
 func (p *Plugin) initConnPool(c config.Config) error {
-	p.connectors = make(map[string]*connector)
+	connectors := make(map[string]*connector)
 	for k, connection := range c.Connections {
 		var connectConfig ConnectConfig
 		if err := helper.Map2Struct(connection, &connectConfig); err != nil {
@@ -53,9 +57,29 @@ func (p *Plugin) initConnPool(c config.Config) error {
 			p.logger.Error(fmt.Sprintf("mqtt connect error: %s", err.Error()))
 			continue
 		}
-		p.connectors[k] = conn
+		connectors[k] = conn
 	}
+
+	p.connMu.Lock()
+	p.connectors = connectors
+	p.connMu.Unlock()
 	return nil
+}
+
+// GetClient 根据连接 key 获取 MQTT 客户端。
+// connectionKey 对应 config 配置文件中 connections 对象的 key。
+// 返回的客户端由 driver-box 统一管理，请勿调用 Disconnect 或影响插件自身的订阅。
+func (p *Plugin) GetClient(connectionKey string) (paho.Client, error) {
+	p.connMu.RLock()
+	conn, ok := p.connectors[connectionKey]
+	p.connMu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("mqtt connection key %q not found", connectionKey)
+	}
+	if conn == nil || conn.client == nil {
+		return nil, fmt.Errorf("mqtt client for connection key %q is not initialized", connectionKey)
+	}
+	return conn.client, nil
 }
 
 // Connector 连接器
@@ -65,9 +89,12 @@ func (p *Plugin) Connector(deviceId string) (plugin.Connector, error) {
 	if !ok {
 		return nil, errors.New("not found device connection key")
 	}
-	c, ok := p.connectors[device.ConnectionKey]
+	p.connMu.RLock()
+	connectors := p.connectors
+	c, ok := connectors[device.ConnectionKey]
+	p.connMu.RUnlock()
 	if !ok {
-		helper.Logger.Error("not found connection key, key is ", zap.String("key", device.ConnectionKey), zap.Any("connections", p.connectors))
+		helper.Logger.Error("not found connection key, key is ", zap.String("key", device.ConnectionKey), zap.Any("connections", connectors))
 		return nil, errors.New("not found connection key, key is " + device.ConnectionKey)
 	}
 	return c, nil
@@ -78,8 +105,14 @@ func (p *Plugin) Destroy() error {
 	if p.ls != nil {
 		helper.Close(p.ls)
 	}
+	p.connMu.Lock()
 	connectors := p.connectors
+	p.connectors = nil
+	p.connMu.Unlock()
 	for _, conn := range connectors {
+		if conn == nil || conn.client == nil {
+			continue
+		}
 		conn := conn
 		go func() {
 			conn.client.Disconnect(0)
