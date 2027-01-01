@@ -80,3 +80,13 @@ func (export *MqttExport) OnEvent(eventCode event.EventCode, key string, eventVa
 func (export *MqttExport) IsReady() bool {
 	return export.init
 }
+
+// Destroy 销毁导出模块并断开 MQTT 连接
+func (export *MqttExport) Destroy() error {
+	export.init = false
+	if export.client != nil {
+		export.client.Disconnect(250)
+		export.client = nil
+	}
+	return nil
+}
